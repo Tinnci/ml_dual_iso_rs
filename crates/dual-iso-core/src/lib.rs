@@ -213,19 +213,19 @@ pub fn process(raw: RawImage, config: &ProcessConfig) -> Result<RawImage, DualIs
 }
 
 /// Build linear-to-EV and EV-to-linear lookup tables.
-/// EV_RESOLUTION slots per stop, range -10..+14 EV.
-pub fn build_ev_tables(black_level: u16, white_level: u16) -> (Vec<u16>, Vec<i32>) {
+/// EV_RESOLUTION slots per stop, range -10..+16 EV.
+/// EV is measured in raw counts above black. White clipping happens during blending.
+pub fn build_ev_tables(black_level: u16, _white_level: u16) -> (Vec<u16>, Vec<i32>) {
     const EV_RES: i32 = crate::types::EV_RESOLUTION;
-    const MAX_EV: i32 = 14 * EV_RES;
+    const MAX_EV: i32 = 16 * EV_RES;
     const MIN_EV: i32 = -10 * EV_RES;
     const LUT_SIZE: usize = (MAX_EV - MIN_EV) as usize;
 
     // ev2raw: EV index (offset by 10*EV_RES) → raw 16-bit value
     let mut ev2raw = vec![0u16; LUT_SIZE];
-    let range = (white_level - black_level) as f64;
     for (i, slot) in ev2raw.iter_mut().enumerate() {
         let ev = (i as i32 + MIN_EV) as f64 / EV_RES as f64;
-        let linear = range * 2f64.powf(ev);
+        let linear = 2f64.powf(ev);
         let raw = (linear + black_level as f64).round() as i64;
         *slot = raw.clamp(0, u16::MAX as i64) as u16;
     }
@@ -243,4 +243,24 @@ pub fn build_ev_tables(black_level: u16, white_level: u16) -> (Vec<u16>, Vec<i32
     }
 
     (ev2raw, raw2ev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ev_tables_round_trip_raw_samples() {
+        for (black, white) in [(2048, 14000), (0, u16::MAX)] {
+            let (ev2raw, raw2ev) = build_ev_tables(black, white);
+            for sample in black..=white {
+                let ev = raw2ev[usize::from(sample)];
+                let restored = ev2raw[(ev + 10 * EV_RESOLUTION) as usize];
+                assert!(
+                    restored.abs_diff(sample) <= 1,
+                    "black={black}, white={white}, sample={sample}, restored={restored}"
+                );
+            }
+        }
+    }
 }
