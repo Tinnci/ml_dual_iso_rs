@@ -148,6 +148,8 @@ pub struct RawMetadata {
     pub rgb_cam: [[f32; 4]; 3],
     pub camera_make: String,
     pub camera_model: String,
+    /// Number of columns before the active area. Zero when unknown.
+    pub left_margin: usize,
     pub bits_per_pixel: u8,
     /// Original EXIF blob (embedded verbatim in output DNG).
     pub exif_blob: Vec<u8>,
@@ -170,6 +172,7 @@ impl Default for RawMetadata {
             ],
             camera_make: String::new(),
             camera_model: String::new(),
+            left_margin: 0,
             bits_per_pixel: 14,
             exif_blob: Vec::new(),
             exif: ExifInfo::default(),
