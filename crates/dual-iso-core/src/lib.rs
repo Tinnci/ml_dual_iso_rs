@@ -88,56 +88,21 @@ pub fn quick_analyze(raw: &RawImage) -> DualIsoAnalysis {
 
 /// Run the full dual-ISO processing pipeline on a RawImage.
 /// Returns the processed 16-bit output image ready for DNG writing.
-pub fn process(raw: RawImage, config: &ProcessConfig) -> Result<RawImage, DualIsoError> {
+pub fn process(mut raw: RawImage, config: &ProcessConfig) -> Result<RawImage, DualIsoError> {
     use pipeline::*;
-
-    tracing::info!("detecting ISO line pattern");
-    let pattern = detect::analyze_iso_lines(&raw)?;
-    tracing::debug!(?pattern, "ISO line pattern");
-
-    tracing::info!("deinterlacing ISO planes");
-    let (mut bright_buf, mut dark_buf) = deinterlace::split_iso_planes(&raw.buffer, &pattern);
-
-    if config.use_stripe_fix {
-        tracing::info!("fixing horizontal stripes");
-        rayon::join(
-            || stripe_fix::fix_stripes(&mut bright_buf),
-            || stripe_fix::fix_stripes(&mut dark_buf),
-        );
-    }
-
-    if config.bad_pixels != BadPixelFix::Disabled {
-        tracing::info!("fixing bad pixels");
-        let aggressive = config.bad_pixels == BadPixelFix::Aggressive;
-        let mark = config.mark_bad_pixels_black;
-        rayon::join(
-            || bad_pixels::fix_bad_pixels(&mut bright_buf, aggressive, mark),
-            || bad_pixels::fix_bad_pixels(&mut dark_buf, aggressive, mark),
-        );
-    }
-
-    let (ev2raw, raw2ev) = build_ev_tables(raw.meta.black_level, raw.meta.white_level);
-
-    tracing::info!("interpolating (method={:?})", config.interp_method);
-    let (bright_interp, dark_interp) = rayon::join(
-        || interpolate::interpolate(&bright_buf, config, &raw.meta, &ev2raw, &raw2ev),
-        || interpolate::interpolate(&dark_buf, config, &raw.meta, &ev2raw, &raw2ev),
-    );
-
-    tracing::info!("blending dual-ISO planes");
-    let mut blended = blend::blend_iso_planes(blend::BlendParams {
-        bright: &bright_interp,
-        dark: &dark_interp,
-        _pattern: &pattern,
-        _config: config,
-        ev2raw: &ev2raw,
-        raw2ev: &raw2ev,
-        black_level: raw.meta.black_level,
-        white_level: raw.meta.white_level,
-    });
-
-    if config.chroma_smooth != ChromaSmoothSize::None {
-        tracing::info!("chroma smoothing ({:?})", config.chroma_smooth);
+    let c = detect::calibrate(&raw)?;
+    let mut blended = fusion::fuse(&raw, &c, config);
+    let scale = (65535 / raw.meta.white_level.max(1)).clamp(1, 4);
+    raw.meta.black_level *= scale;
+    raw.meta.white_level *= scale;
+    raw.meta.bits_per_pixel = 16;
+    if config.chroma_smooth != ChromaSmoothSize::None
+        && matches!(
+            raw.meta.bayer_pattern,
+            BayerPattern::Rggb | BayerPattern::Bggr
+        )
+    {
+        let (ev2raw, raw2ev) = build_ev_tables(raw.meta.black_level, raw.meta.white_level);
         chroma_smooth::chroma_smooth(&mut blended, config.chroma_smooth, &raw2ev, &ev2raw);
     }
 
@@ -169,8 +134,8 @@ pub fn build_ev_tables(black_level: u16, _white_level: u16) -> (Vec<u16>, Vec<i3
         *slot = raw.clamp(0, u16::MAX as i64) as u16;
     }
 
-    // raw2ev: raw value (0..0xFFFFF) → EV index
-    let mut raw2ev = vec![i32::MIN; 0x10_0000];
+    // All input samples are u16.
+    let mut raw2ev = vec![i32::MIN; 0x1_0000];
     for (raw_val, ev_idx) in raw2ev.iter_mut().enumerate() {
         let linear = (raw_val as f64) - black_level as f64;
         if linear <= 0.0 {
@@ -199,6 +164,39 @@ mod tests {
                     restored.abs_diff(sample) <= 1,
                     "black={black}, white={white}, sample={sample}, restored={restored}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_ev_roundtrip_preserves_headroom() {
+        let (rev, fwd) = build_ev_tables(2048, 14000);
+        for x in [2048, 2049, 2077, 2400, 6000, 13999, 45000, 65200] {
+            assert!(rev[(fwd[x] + 10 * EV_RESOLUTION) as usize].abs_diff(x as u16) <= 1);
+        }
+    }
+    #[test]
+    fn phase_and_colour_survive_all_four_offsets() {
+        for shift in 0..4 {
+            let mut buffer = RawBuffer::new(72, 64);
+            let values = [210, 320, 320, 130];
+            for y in 0..64 {
+                for x in 0..72 {
+                    let gain = if (y + shift) % 4 < 2 { 8 } else { 1 };
+                    buffer.set_pixel(x, y, 2048 + gain * values[y % 2 * 2 + x % 2]);
+                }
+            }
+            let raw = RawImage {
+                buffer,
+                meta: RawMetadata::default(),
+            };
+            assert!(quick_analyze(&raw).is_dual_iso);
+            let output = process(raw, &ProcessConfig::default()).unwrap();
+            for y in 0..64 {
+                for x in 0..72 {
+                    let expected = 4 * (2048 + values[y % 2 * 2 + x % 2]);
+                    assert!(output.buffer.pixel(x, y).abs_diff(expected) < 4);
+                }
             }
         }
     }
