@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
-use rayon::prelude::*;
 
 use dual_iso_core::{
     BadPixelFix, ChromaSmoothSize, Compression, InterpolationMethod, ProcessConfig, WhiteBalance,
@@ -195,17 +194,19 @@ fn main() -> Result<()> {
 
     let config = build_config(&cli);
 
-    // Process files in parallel (rayon).
-    let results: Vec<Result<PathBuf>> = cli
-        .files
-        .par_iter()
-        .map(|path| process_file(path, &config))
-        .collect();
-
+    // Parallelise rows rather than allocating a complete RAW pipeline per argument.
     let mut had_error = false;
-    for r in results {
-        match r {
+    for path in &cli.files {
+        match process_file(path, &config) {
             Ok(out) => println!("  -> {}", out.display()),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<dual_iso_core::DualIsoError>(),
+                    Some(dual_iso_core::DualIsoError::NotDualIso)
+                ) =>
+            {
+                println!("Ordinary RAW (skipped): {}", path.display())
+            }
             Err(e) => {
                 eprintln!("Error: {e:#}");
                 had_error = true;

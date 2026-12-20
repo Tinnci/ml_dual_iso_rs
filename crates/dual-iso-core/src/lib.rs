@@ -53,97 +53,36 @@ pub fn quick_analyze(raw: &RawImage) -> DualIsoAnalysis {
         }
     });
 
-    let total_mean = phase_means.iter().sum::<f64>() / 4.0;
-    let is_bright: [bool; 4] = std::array::from_fn(|i| phase_means[i] > total_mean);
-    let bright_count = is_bright.iter().filter(|&&b| b).count();
-
-    let pattern: String = is_bright
-        .iter()
-        .map(|&b| if b { 'B' } else { 'd' })
-        .collect();
-
-    // Strict dual-ISO criteria (from original cr2hdr):
-    //   - exactly 2 bright and 2 dark phases
-    //   - alternating: is_bright[0] != is_bright[2] && is_bright[1] != is_bright[3]
-    let alternating =
-        bright_count == 2 && is_bright[0] != is_bright[2] && is_bright[1] != is_bright[3];
-
-    // Compute EV separation between bright/dark groups.
-    let (bright_mean, dark_mean) = if bright_count > 0 && bright_count < 4 {
-        let bm: f64 = phase_means
-            .iter()
-            .zip(is_bright.iter())
-            .filter(|&(_, &b)| b)
-            .map(|(m, _)| m)
-            .sum::<f64>()
-            / bright_count as f64;
-        let dm: f64 = phase_means
-            .iter()
-            .zip(is_bright.iter())
-            .filter(|&(_, &b)| !b)
-            .map(|(m, _)| m)
-            .sum::<f64>()
-            / (4 - bright_count) as f64;
-        (bm, dm)
-    } else {
-        (total_mean, total_mean)
+    let found = detect::analyze_iso_lines(raw).ok();
+    let (pattern, iso_low, iso_high) = match &found {
+        Some(p) => (
+            p.is_bright
+                .iter()
+                .map(|&v| if v { 'B' } else { 'd' })
+                .collect::<String>(),
+            p.iso_lowlight,
+            p.iso_highlight,
+        ),
+        None => ("----".into(), 0, 0),
     };
-
-    let ev_sep = if dark_mean > 1.0 {
-        (bright_mean / dark_mean).log2()
-    } else {
-        0.0
-    };
-
-    // Confidence: alternating pattern + meaningful EV separation (>0.5 stop).
-    let confidence = if alternating && ev_sep > 0.5 {
-        (ev_sep / 4.0).clamp(0.3, 1.0) // ~1.0 at 4-stop separation
-    } else if bright_count == 2 && ev_sep > 0.3 {
-        0.2 // weak signal
-    } else {
-        0.0
-    };
-
-    let is_dual_iso = alternating && ev_sep > 0.5;
-
-    let iso_ratio = ev_sep.round() as u32;
-    let iso_low = 100;
-    let iso_high = if is_dual_iso {
-        100 * (1 << iso_ratio)
-    } else {
-        0
-    };
-
-    let status = if is_dual_iso {
-        format!(
-            "Dual ISO detected: ~{:.1} EV separation ({}/{})",
-            ev_sep, iso_low, iso_high
-        )
-    } else if bright_count == 2 {
-        format!("Unlikely dual ISO (EV sep = {ev_sep:.2}, pattern = {pattern})")
-    } else {
-        "Not dual ISO".into()
-    };
-
-    // Also try detect::analyze_iso_lines to see if the pipeline would accept it.
-    let pipeline_ok = detect::analyze_iso_lines(raw).is_ok();
-
-    let final_status = if is_dual_iso && pipeline_ok {
-        status
-    } else if is_dual_iso && !pipeline_ok {
-        format!("{status} (pipeline may reject)")
-    } else {
-        status
-    };
-
+    let is_dual_iso = found.is_some();
+    let ev = (iso_high.max(1) as f64 / iso_low.max(1) as f64).log2();
     DualIsoAnalysis {
         is_dual_iso,
-        confidence,
         phase_means,
         pattern,
         iso_low,
         iso_high,
-        status: final_status,
+        confidence: if is_dual_iso {
+            (ev / 4.).clamp(0.3, 1.)
+        } else {
+            0.
+        },
+        status: if is_dual_iso {
+            format!("Dual ISO, {ev:.2} EV")
+        } else {
+            "No usable dual ISO pattern".into()
+        },
     }
 }
 
