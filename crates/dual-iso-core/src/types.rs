@@ -20,9 +20,9 @@ impl BayerPattern {
         // (col, row) for [R, G1, G2, B]
         match self {
             Self::Rggb => [(0, 0), (1, 0), (0, 1), (1, 1)],
-            Self::Gbrg => [(1, 0), (0, 0), (1, 1), (0, 1)],
+            Self::Gbrg => [(0, 1), (0, 0), (1, 1), (1, 0)],
             Self::Bggr => [(1, 1), (0, 1), (1, 0), (0, 0)],
-            Self::Grbg => [(0, 0), (1, 0), (0, 1), (1, 1)], // same layout as RGGB channel-wise
+            Self::Grbg => [(1, 0), (0, 0), (1, 1), (0, 1)],
         }
     }
 
@@ -137,6 +137,8 @@ pub struct ExifInfo {
 
 #[derive(Debug, Clone)]
 pub struct RawMetadata {
+    // The pixel vector has been moved out. Retain the camera profile and EXIF for DNG export.
+    pub source: Option<Box<(rawler::RawImage, rawler::decoders::RawMetadata)>>,
     pub black_level: u16,
     pub white_level: u16,
     pub bayer_pattern: BayerPattern,
@@ -158,6 +160,7 @@ pub struct RawMetadata {
 impl Default for RawMetadata {
     fn default() -> Self {
         Self {
+            source: None,
             black_level: 2048,
             white_level: 15000,
             bayer_pattern: BayerPattern::Rggb,

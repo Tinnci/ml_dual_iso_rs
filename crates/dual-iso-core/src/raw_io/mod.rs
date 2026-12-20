@@ -10,23 +10,35 @@ pub fn read_raw(path: &Path) -> Result<RawImage, DualIsoError> {
     use rawler::rawimage::RawPhotometricInterpretation;
 
     // rawler's simplest public API: decode_file
-    let raw = rawler::decode_file(path).map_err(|e| DualIsoError::DecodeError(e.to_string()))?;
+    let mut raw =
+        rawler::decode_file(path).map_err(|e| DualIsoError::DecodeError(e.to_string()))?;
 
     // Extract 16-bit pixel data.
-    let (data, width, height) = match raw.data {
-        RawImageData::Integer(v) => (v, raw.width, raw.height),
-        RawImageData::Float(_) => {
-            return Err(DualIsoError::UnsupportedFormat(
-                "floating-point raw not supported".into(),
-            ));
-        }
-    };
+    let (data, width, height) =
+        match std::mem::replace(&mut raw.data, RawImageData::Integer(Vec::new())) {
+            RawImageData::Integer(v) => (v, raw.width, raw.height),
+            RawImageData::Float(_) => {
+                return Err(DualIsoError::UnsupportedFormat(
+                    "floating-point raw not supported".into(),
+                ));
+            }
+        };
 
     // Determine Bayer pattern from photometric interpretation.
     let cfa_name = match &raw.photometric {
         RawPhotometricInterpretation::Cfa(cfg) => cfg.cfa.name.clone(),
-        _ => "RGGB".to_string(),
+        _ => {
+            return Err(DualIsoError::UnsupportedFormat(
+                "Bayer mosaic required".into(),
+            ));
+        }
     };
+    if !matches!(cfa_name.as_str(), "RGGB" | "GRBG" | "GBRG" | "BGGR")
+        || raw.cpp != 1
+        || data.len() != width * height
+    {
+        return Err(DualIsoError::UnsupportedFormat(cfa_name));
+    }
     let bayer_pattern = cfa_to_bayer(&cfa_name);
 
     // Black level: use the first rational value.
@@ -48,7 +60,10 @@ pub fn read_raw(path: &Path) -> Result<RawImage, DualIsoError> {
     let pre_mul = [raw.wb_coeffs[0], raw.wb_coeffs[1], raw.wb_coeffs[2]];
 
     // Extract EXIF via decoder metadata API.
-    let exif = extract_exif(path);
+    let (exif, metadata) = extract_exif(path).unwrap_or_else(|err| {
+        tracing::warn!(%err, "could not read optional EXIF metadata");
+        Default::default()
+    });
 
     let meta = RawMetadata {
         black_level,
@@ -62,6 +77,7 @@ pub fn read_raw(path: &Path) -> Result<RawImage, DualIsoError> {
         bits_per_pixel: raw.bps as u8,
         exif_blob: Vec::new(),
         exif,
+        source: Some(Box::new((raw, metadata))),
     };
 
     Ok(RawImage {
@@ -75,21 +91,14 @@ pub fn read_raw(path: &Path) -> Result<RawImage, DualIsoError> {
 }
 
 /// Extract EXIF fields using rawler's decoder metadata API.
-/// Returns a default `ExifInfo` on any failure (non-fatal).
-fn extract_exif(path: &Path) -> ExifInfo {
-    use rawler::decoders::RawDecodeParams;
-    use rawler::rawsource::RawSource;
-
-    let Ok(source) = RawSource::new(path) else {
-        return ExifInfo::default();
-    };
-    let Ok(decoder) = rawler::get_decoder(&source) else {
-        return ExifInfo::default();
-    };
-    let params = RawDecodeParams::default();
-    let Ok(meta) = decoder.raw_metadata(&source, &params) else {
-        return ExifInfo::default();
-    };
+fn extract_exif(path: &Path) -> Result<(ExifInfo, rawler::decoders::RawMetadata), DualIsoError> {
+    use rawler::{decoders::RawDecodeParams, rawsource::RawSource};
+    let source = RawSource::new(path).map_err(|e| DualIsoError::DecodeError(e.to_string()))?;
+    let decoder =
+        rawler::get_decoder(&source).map_err(|e| DualIsoError::DecodeError(e.to_string()))?;
+    let meta = decoder
+        .raw_metadata(&source, &RawDecodeParams::default())
+        .map_err(|e| DualIsoError::DecodeError(e.to_string()))?;
     let e = &meta.exif;
 
     // Shutter speed: prefer exposure_time rational (e.g. "1/500 s")
@@ -118,14 +127,17 @@ fn extract_exif(path: &Path) -> ExifInfo {
         format!("{v:.0} mm")
     });
 
-    ExifInfo {
-        exposure_time,
-        fnumber,
-        iso,
-        focal_length,
-        date_time_original: e.date_time_original.clone(),
-        lens_model: e.lens_model.clone(),
-    }
+    Ok((
+        ExifInfo {
+            exposure_time,
+            fnumber,
+            iso,
+            focal_length,
+            date_time_original: e.date_time_original.clone(),
+            lens_model: e.lens_model.clone(),
+        },
+        meta,
+    ))
 }
 
 /// Extract an embedded JPEG thumbnail from a RAW file.
