@@ -205,10 +205,13 @@ pub fn process(raw: RawImage, config: &ProcessConfig) -> Result<RawImage, DualIs
     let wb_multipliers = white_balance::compute_wb(&blended, &raw.meta, &config.white_balance);
     tracing::debug!(?wb_multipliers, "white balance");
 
-    let result = RawImage {
+    let mut result = RawImage {
         buffer: blended,
         meta: raw.meta,
     };
+    if wb_multipliers.iter().all(|v| v.is_finite() && *v > 0.0) {
+        result.meta.pre_mul = wb_multipliers;
+    }
     Ok(result)
 }
 

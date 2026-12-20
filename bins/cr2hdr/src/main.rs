@@ -229,6 +229,9 @@ fn process_file(input: &Path, config: &ProcessConfig) -> Result<PathBuf> {
         return Ok(out_path);
     }
 
+    if out_path.exists() {
+        anyhow::bail!("Refusing to overwrite {}", out_path.display());
+    }
     tracing::info!("reading {}", input.display());
     let raw = read_raw(input).with_context(|| format!("reading {}", input.display()))?;
 

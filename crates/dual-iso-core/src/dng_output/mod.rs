@@ -8,6 +8,107 @@ use flate2::write::ZlibEncoder;
 use crate::error::DualIsoError;
 use crate::types::{Compression, ProcessConfig, RawImage};
 
+// Build the embedded thumbnail from the merged mosaic, without the alternating ISO rows.
+fn thumbnail(image: &RawImage) -> image::DynamicImage {
+    let b = &image.buffer;
+    let mut samples = Vec::new();
+    let mut levels = Vec::new();
+    let w = 360usize.min(b.width);
+    let h = (w * b.height / b.width).clamp(1, 720);
+    let [red, _, blue] = image.meta.pre_mul;
+    for y in 0..h {
+        for x in 0..w {
+            let col = (x * b.width / w).min(b.width - 2) & !1;
+            let row = (y * b.height / h).min(b.height - 2) & !1;
+            let [r, g1, g2, bv] = image.meta.bayer_pattern.offsets().map(|(i, j)| {
+                b.pixel(col + i, row + j)
+                    .saturating_sub(image.meta.black_level) as f32
+            });
+            let rgb = [r * red, (g1 + g2) * 0.5, bv * blue];
+            levels.push(rgb[1]);
+            samples.push(rgb);
+        }
+    }
+    let mid = levels.len() / 2;
+    let key = levels
+        .select_nth_unstable_by(mid, f32::total_cmp)
+        .1
+        .max(10.)
+        * 4.;
+    let thumb = image::RgbImage::from_fn(w as u32, h as u32, |x, y| {
+        image::Rgb(
+            samples[y as usize * w + x as usize].map(|v| (255. * (v / (v + key)).sqrt()) as u8),
+        )
+    });
+    image::DynamicImage::ImageRgb8(thumb)
+}
+
+// Preserve camera colour transforms, active area, white balance and EXIF in the output.
+fn camera_dng(
+    path: &Path,
+    image: &RawImage,
+    config: &ProcessConfig,
+    camera: &rawler::RawImage,
+    metadata: &rawler::decoders::RawMetadata,
+) -> Result<(), DualIsoError> {
+    use rawler::{
+        dng::{
+            CropMode, DNG_VERSION_V1_4, DngCompression, DngPhotometricConversion, writer::DngWriter,
+        },
+        rawimage::{BlackLevel, WhiteLevel},
+        tags::{ExifTag, TiffCommonTag},
+    };
+    if image.buffer.width < 2 || image.buffer.height < 2 {
+        return Err(DualIsoError::ImageTooSmall);
+    }
+    let mut raw = camera.clone();
+    raw.data = rawler::RawImageData::Integer(image.buffer.data.clone());
+    raw.bps = 16;
+    raw.blacklevel = BlackLevel::new(&[image.meta.black_level as u32], 1, 1, 1);
+    raw.whitelevel = WhiteLevel::new(vec![image.meta.white_level as u32]);
+    raw.blackareas.clear();
+    let [r, g, b] = image.meta.pre_mul;
+    raw.wb_coeffs = [r, g, b, f32::NAN];
+    let compression = match config.compression {
+        Compression::None => DngCompression::Uncompressed,
+        Compression::Lossless => DngCompression::Lossless,
+        _ => return Err(DualIsoError::UnsupportedFormat("lossy output".into())),
+    };
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let mut write = || -> rawler::Result<()> {
+        let mut dng = DngWriter::new(&mut bytes, DNG_VERSION_V1_4)?;
+        let mut frame = dng.subframe(0);
+        frame.raw_image(
+            &raw,
+            CropMode::ActiveArea,
+            compression,
+            DngPhotometricConversion::Original,
+            1,
+        )?;
+        frame.finalize()?;
+        dng.thumbnail(&thumbnail(image))?;
+        dng.load_base_tags(&raw)?;
+        dng.load_metadata(metadata)?;
+        dng.root_ifd_mut()
+            .add_tag(TiffCommonTag::Model, raw.model.as_str());
+        let rotation = metadata
+            .exif
+            .orientation
+            .unwrap_or_else(|| raw.orientation.to_u16());
+        dng.root_ifd_mut()
+            .add_tag(ExifTag::Orientation, rotation.clamp(1, 8));
+        Ok(dng.close()?)
+    };
+    write().map_err(|e| DualIsoError::DngOutputError(e.to_string()))?;
+    let mut out = File::create_new(path)?;
+    if let Err(e) = out.write_all(bytes.get_ref()).and_then(|_| out.sync_all()) {
+        drop(out);
+        let _ = std::fs::remove_file(path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// Write a processed `RawImage` as a minimal 16-bit DNG file.
 ///
 /// Supports uncompressed (Compression=1) and lossless Deflate (Compression=8)
@@ -17,6 +118,10 @@ pub fn write_dng(
     image: &RawImage,
     config: &ProcessConfig,
 ) -> Result<(), DualIsoError> {
+    if let Some(context) = &image.meta.source {
+        return camera_dng(path, image, config, &context.0, &context.1);
+    }
+    // Synthetic images have no source camera profile.
     let use_deflate = config.compression == Compression::Lossless;
     if use_deflate {
         write_dng_deflate(path, image)

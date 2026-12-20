@@ -19,82 +19,101 @@ pub fn compute_wb(buf: &RawBuffer, meta: &RawMetadata, mode: &WhiteBalance) -> [
     }
 }
 
-/// Estimate white balance by analysing "nearly grey" pixels.
-///
-/// For each 2×2 Bayer block, compute R−G and B−G differences.  Pixels
-/// where both differences are small are "grey".  Return the multipliers
-/// that make those pixels perfectly grey.
+/// Estimate the joint illuminant from small patches. Individual pixel ratios
+/// have severe integer bias in underexposed shadows. Prefer well-lit patches
+/// and avoid combining the red peak of one object with the blue of another.
 fn gray_wb(buf: &RawBuffer, meta: &RawMetadata, use_max: bool) -> [f32; 3] {
-    let w = buf.width;
-    let h = buf.height;
-    let black = meta.black_level as i32;
-
-    // Use a histogram of R-G and B-G chrominance.
-    const HIST_SIZE: usize = 4096;
-    const OFFSET: i32 = HIST_SIZE as i32 / 2;
-    let mut hist_rg = vec![0u32; HIST_SIZE];
-    let mut hist_bg = vec![0u32; HIST_SIZE];
-
-    for y in (2..(h - 2)).step_by(2) {
-        for x in (2..(w - 2)).step_by(2) {
-            let r = buf.pixel(x, y) as i32 - black;
-            let g1 = buf.pixel(x + 1, y) as i32 - black;
-            let g2 = buf.pixel(x, y + 1) as i32 - black;
-            let b = buf.pixel(x + 1, y + 1) as i32 - black;
-            if r <= 0 || g1 <= 0 || g2 <= 0 || b <= 0 {
+    const N: usize = 80;
+    let mut hist = vec![0f32; N * N];
+    let offsets = meta.bayer_pattern.offsets();
+    let black = meta.black_level as f32;
+    let clip = (meta.white_level as f32 - black) * 0.84;
+    let mut samples = Vec::new();
+    for y in (buf.height / 32 * 2..buf.height.saturating_sub(8)).step_by(8) {
+        for x in (buf.width / 48 * 2..buf.width.saturating_sub(8)).step_by(8) {
+            let mut sum = [0u32; 4];
+            for dy in (0..8).step_by(2) {
+                for dx in (0..8).step_by(2) {
+                    for (i, (a, b)) in offsets.iter().enumerate() {
+                        sum[i] += buf.pixel(x + dx + a, y + dy + b) as u32;
+                    }
+                }
+            }
+            let [r, g1, g2, b] = sum.map(|s| s as f32 / 16. - black);
+            let g = (g1 + g2) * 0.5;
+            if r.min(b).min(g) < 3. || g.max(r).max(b) > clip {
                 continue;
             }
-            let g = (g1 + g2) / 2;
-            // Use log ratios to be exposure-invariant.
-            let rg = ((r as f32).log2() - (g as f32).log2()) * 256.0;
-            let bg = ((b as f32).log2() - (g as f32).log2()) * 256.0;
-            let irg = (rg as i32 + OFFSET).clamp(0, HIST_SIZE as i32 - 1) as usize;
-            let ibg = (bg as i32 + OFFSET).clamp(0, HIST_SIZE as i32 - 1) as usize;
-            hist_rg[irg] += 1;
-            hist_bg[ibg] += 1;
+            let (red, blue) = (g / r, g / b);
+            if !(0.9..3.8).contains(&red) || !(0.8..4.5).contains(&blue) {
+                continue;
+            }
+            let (u, v) = (red.log2(), blue.log2());
+            let i = (u * 28. + 10.).round() as usize;
+            let j = (v * 28. + 10.).round() as usize;
+            let weight = (g / 200.).sqrt().min(1.0);
+            hist[i * N + j] += weight;
+            samples.push([u, v, weight]);
         }
     }
-
-    let rg_peak = if use_max {
-        peak_max(&hist_rg)
-    } else {
-        peak_median(&hist_rg)
-    };
-    let bg_peak = if use_max {
-        peak_max(&hist_bg)
-    } else {
-        peak_median(&hist_bg)
-    };
-
-    let rg_log = (rg_peak as f32 - OFFSET as f32) / 256.0;
-    let bg_log = (bg_peak as f32 - OFFSET as f32) / 256.0;
-
-    // Multipliers: scale R and B to make them equal to G.
-    let r_mul = 2f32.powf(-rg_log);
-    let b_mul = 2f32.powf(-bg_log);
-
-    tracing::debug!(r_mul, b_mul, rg_peak, bg_peak, "computed WB multipliers");
-    [r_mul, 1.0, b_mul]
-}
-
-fn peak_max(hist: &[u32]) -> usize {
-    hist.iter()
-        .enumerate()
-        .max_by_key(|&(_, v)| v)
-        .map(|(i, _)| i)
-        .unwrap_or(hist.len() / 2)
-}
-
-fn peak_median(hist: &[u32]) -> usize {
-    let total: u32 = hist.iter().sum();
-    let mut cum = 0u32;
-    for (i, v) in hist.iter().enumerate() {
-        cum += v;
-        if cum >= total / 2 {
-            return i;
+    if samples.len() < 12 {
+        return compute_wb(buf, meta, &WhiteBalance::Exif);
+    }
+    if !use_max {
+        let mid = samples.len() / 2;
+        let mut median = |idx: usize| {
+            samples
+                .select_nth_unstable_by(mid, |a, b| a[idx].total_cmp(&b[idx]))
+                .1[idx]
+                .exp2()
+        };
+        return [median(0), 1., median(1)];
+    }
+    let mut best = (0., 0., 0.);
+    for i in 5..N - 5 {
+        for j in 5..N - 5 {
+            let u = (i as f32 - 10.) / 28.;
+            let v = (j as f32 - 10.) / 28.;
+            let mut mass = 0.;
+            for a in i - 4..=i + 4 {
+                for b in j - 4..=j + 4 {
+                    let xx = (i as f32 - a as f32).powi(2) + (j as f32 - b as f32).powi(2);
+                    mass += hist[a * N + b] * (1. - xx / 22.).max(0.);
+                }
+            }
+            // Weak daylight/tungsten prior, mainly to reject dominant scene colours.
+            if meta.camera_make.eq_ignore_ascii_case("Canon") {
+                mass /= 1. + ((u + v - 1.83) / 0.38).powi(2);
+            }
+            if mass > best.0 {
+                best = (mass, u, v);
+            }
         }
     }
-    hist.len() / 2
+    let mut acc = [0.; 3];
+    for [u, v, w] in samples {
+        let dist = (u - best.1).powi(2) + (v - best.2).powi(2);
+        let wt = w * (1. - dist / 0.04).max(0.);
+        acc[0] += wt * u;
+        acc[1] += wt;
+        acc[2] += wt * v;
+    }
+    if acc[1] <= 0. {
+        return compute_wb(buf, meta, &WhiteBalance::Exif);
+    }
+    let mut wb = [(acc[0] / acc[1]).exp2(), 1., (acc[2] / acc[1]).exp2()];
+    // Do not fully neutralise strongly coloured ambient light. At extreme
+    // tungsten estimates use the camera white point as a weak prior.
+    if meta.camera_make.eq_ignore_ascii_case("Canon") && wb[0] < 1.22 && wb[2] > 2.8 {
+        let camera = compute_wb(buf, meta, &WhiteBalance::Exif);
+        let weight = ((1.22 - wb[0]) * 1.5).clamp(0., 0.28);
+        for i in [0, 2] {
+            if camera[i].is_finite() && camera[i] > 0. {
+                wb[i] *= (camera[i] / wb[i]).powf(weight);
+            }
+        }
+    }
+    wb
 }
 
 /// Convert colour temperature (Kelvin) to approximate RGB multipliers.
@@ -128,4 +147,45 @@ pub fn kelvin_to_rgb(temp_k: f64) -> [f32; 3] {
 
     let max = r.max(g).max(b);
     [r / max, g / max, b / max]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::BayerPattern;
+
+    #[test]
+    fn neutral_patches_recover_colour_ratios_for_all_mosaics() {
+        use BayerPattern::*;
+        for pattern in [Rggb, Gbrg, Bggr, Grbg] {
+            let meta = RawMetadata {
+                bayer_pattern: pattern,
+                ..RawMetadata::default()
+            };
+            let mut buf = RawBuffer::new(64, 64);
+            for y in 0..64 {
+                for x in 0..64 {
+                    let channel = pattern.cfa_bytes()[2 * (y % 2) + x % 2] as usize;
+                    buf.set_pixel(x, y, meta.black_level + [300, 600, 400][channel]);
+                }
+            }
+            for mode in [WhiteBalance::GrayMax, WhiteBalance::GrayMedian] {
+                let [r, g, b] = compute_wb(&buf, &meta, &mode);
+                assert!((r - 2.).abs() < 0.001 && g == 1. && (b - 1.5).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn no_usable_patches_falls_back_to_camera_white_balance() {
+        let meta = RawMetadata {
+            pre_mul: [4., 2., 3.],
+            ..RawMetadata::default()
+        };
+        let buf = RawBuffer::new(64, 64);
+        assert_eq!(
+            compute_wb(&buf, &meta, &WhiteBalance::GrayMax),
+            [2., 1., 1.5]
+        );
+    }
 }
