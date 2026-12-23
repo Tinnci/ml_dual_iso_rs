@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
-use rayon::prelude::*;
 
 use dual_iso_core::{
     BadPixelFix, ChromaSmoothSize, Compression, InterpolationMethod, ProcessConfig, WhiteBalance,
@@ -48,6 +47,10 @@ struct Cli {
     /// Mark bad pixels as black (for troubleshooting).
     #[arg(long)]
     black_bad_pix: bool,
+
+    /// Learn recurring hot pixels here. Use a separate directory for each camera body.
+    #[arg(long, value_name = "DIR")]
+    pixel_map: Option<PathBuf>,
 
     // ── White balance ──────────────────────────────────────────────────────
     /// White balance mode.
@@ -195,17 +198,19 @@ fn main() -> Result<()> {
 
     let config = build_config(&cli);
 
-    // Process files in parallel (rayon).
-    let results: Vec<Result<PathBuf>> = cli
-        .files
-        .par_iter()
-        .map(|path| process_file(path, &config))
-        .collect();
-
+    // Parallelise rows rather than allocating a complete RAW pipeline per argument.
     let mut had_error = false;
-    for r in results {
-        match r {
+    for path in &cli.files {
+        match process_file(path, &config, cli.pixel_map.as_deref()) {
             Ok(out) => println!("  -> {}", out.display()),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<dual_iso_core::DualIsoError>(),
+                    Some(dual_iso_core::DualIsoError::NotDualIso)
+                ) =>
+            {
+                println!("Ordinary RAW (skipped): {}", path.display())
+            }
             Err(e) => {
                 eprintln!("Error: {e:#}");
                 had_error = true;
@@ -221,7 +226,7 @@ fn main() -> Result<()> {
 
 // ─── Per-file processing ─────────────────────────────────────────────────────
 
-fn process_file(input: &Path, config: &ProcessConfig) -> Result<PathBuf> {
+fn process_file(input: &Path, config: &ProcessConfig, pixel_map: Option<&Path>) -> Result<PathBuf> {
     let out_path = derive_output_path(input)?;
 
     if config.skip_existing && out_path.exists() {
@@ -233,7 +238,7 @@ fn process_file(input: &Path, config: &ProcessConfig) -> Result<PathBuf> {
     let raw = read_raw(input).with_context(|| format!("reading {}", input.display()))?;
 
     tracing::info!("processing");
-    let processed = dual_iso_core::process(raw, config)
+    let processed = dual_iso_core::process_with_pixel_map(raw, config, pixel_map)
         .with_context(|| format!("processing {}", input.display()))?;
 
     tracing::info!("writing {}", out_path.display());

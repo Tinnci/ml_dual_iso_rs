@@ -39,6 +39,27 @@ cargo xtask run-cli -- --iso-100 100 --iso-1600 1600 --amaze --cs3x3 my_shot.CR2
 
 ---
 
+## Shadow correction and hot pixels
+
+The converter ignores unreliable colour ratios near the sensor black level.
+With the normal or aggressive bad-pixel setting it also checks isolated bright
+samples against neighbours of the same colour and exposure before blending.
+
+To learn repeated defects across conversions, pass a writable directory dedicated
+to **one camera body**. Use a different directory for each body, even for two
+cameras of the same model.
+
+```bash
+cr2hdr --pixel-map ./camera-a-map shot1.CR2 shot2.CR2
+```
+
+The local history holds sensor indices and frame fingerprints for up to 12
+distinct frames per layout. Three prior observations lower the repair threshold
+only when the current sample is still an isolated outlier. A stationary point
+light can resemble a defect. Omit the option for single-frame repair, or use
+`--bad-pix disabled` to skip both kinds of pixel repair. Colour smoothing has
+its own switch, `--cs none`. To start fresh, select an empty directory.
+
 ## Workspace Layout
 
 ```

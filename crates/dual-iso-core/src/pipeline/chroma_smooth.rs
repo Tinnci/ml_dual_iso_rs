@@ -1,4 +1,5 @@
 use crate::types::{ChromaSmoothSize, RawBuffer};
+use rayon::prelude::*;
 
 const EV_RES: i32 = crate::types::EV_RESOLUTION;
 
@@ -20,61 +21,86 @@ pub fn chroma_smooth(buf: &mut RawBuffer, size: ChromaSmoothSize, raw2ev: &[i32]
     // Work on a copy so reads and writes don't interfere.
     let src = buf.clone();
 
-    for y in (4..(h as i64 - 5)).step_by(2) {
-        for x in (4..(w as i64 - 4)).step_by(2) {
-            // Green average for the 2×2 block at (x,y).
-            let g1 = src.pixel_clamped(x + 1, y) as usize;
-            let g2 = src.pixel_clamped(x, y + 1) as usize;
-            let ge = (raw2ev_safe(raw2ev, g1) + raw2ev_safe(raw2ev, g2)) / 2;
-
-            // Skip very dark areas — noise there looks bad anyway.
-            if ge < 2 * EV_RES {
-                continue;
-            }
-
-            // Collect neighbourhood samples.
-            let r_max = 2 * ((radius / 2 + 1) as usize);
-            let half = radius / 2;
-            let mut med_r: Vec<i32> = Vec::with_capacity(r_max * r_max);
-            let mut med_b: Vec<i32> = Vec::with_capacity(r_max * r_max);
-
-            let mut i = -half * 2;
-            while i <= half * 2 {
-                let mut j = -half * 2;
-                while j <= half * 2 {
-                    // For 2×2 mode, skip the diagonal corners.
-                    if radius == 2 && i.abs() + j.abs() == 4 {
-                        j += 2;
-                        continue;
-                    }
-                    let r = src.pixel_clamped(x + i, y + j) as usize;
-                    let g1 = src.pixel_clamped(x + i + 1, y + j) as usize;
-                    let g2 = src.pixel_clamped(x + i, y + j + 1) as usize;
-                    let b = src.pixel_clamped(x + i + 1, y + j + 1) as usize;
-                    let ge_local = (raw2ev_safe(raw2ev, g1) + raw2ev_safe(raw2ev, g2)) / 2;
-                    med_r.push(raw2ev_safe(raw2ev, r) - ge_local);
-                    med_b.push(raw2ev_safe(raw2ev, b) - ge_local);
-                    j += 2;
-                }
-                i += 2;
-            }
-
-            let dr = median_i32(&mut med_r);
-            let db = median_i32(&mut med_b);
-
-            if ge + dr <= EV_RES {
-                continue;
-            }
-            if ge + db <= EV_RES {
-                continue;
-            }
-
-            let r_out = ev2raw_safe(ev2raw, ge + dr);
-            let b_out = ev2raw_safe(ev2raw, ge + db);
-            buf.set_pixel(x as usize, y as usize, r_out);
-            buf.set_pixel(x as usize + 1, y as usize + 1, b_out);
-        }
+    if w < 10 || h < 10 {
+        return;
     }
+    buf.data
+        .par_chunks_exact_mut(w * 2)
+        .enumerate()
+        .for_each(|(index, rows)| {
+            let y = 2 * index as i64;
+            if y < 4 || y >= h as i64 - 5 {
+                return;
+            }
+            for x in (4..(w as i64 - 4)).step_by(2) {
+                // Green average for the 2×2 block at (x,y).
+                let g1 = src.pixel_clamped(x + 1, y) as usize;
+                let g2 = src.pixel_clamped(x, y + 1) as usize;
+                let ga = raw2ev_safe(raw2ev, g1);
+                let gb = raw2ev_safe(raw2ev, g2);
+                // Below black the log table returns a sentinel, not a measured
+                // colour ratio. Keep very faint blocks in linear sensor space.
+                if ga.min(gb) < 4 * EV_RES {
+                    continue;
+                }
+                let ge = (ga + gb) / 2;
+
+                // Collect neighbourhood samples.
+                let half = radius / 2;
+                let mut med_r = [0i32; 25];
+                let mut med_b = [0i32; 25];
+                let mut count = 0;
+                let mut i = -half * 2;
+                while i <= half * 2 {
+                    let mut j = -half * 2;
+                    while j <= half * 2 {
+                        // For 2×2 mode, skip the diagonal corners.
+                        if radius == 2 && i.abs() + j.abs() == 4 {
+                            j += 2;
+                            continue;
+                        }
+                        let r = src.pixel_clamped(x + i, y + j) as usize;
+                        let g1 = src.pixel_clamped(x + i + 1, y + j) as usize;
+                        let g2 = src.pixel_clamped(x + i, y + j + 1) as usize;
+                        let b = src.pixel_clamped(x + i + 1, y + j + 1) as usize;
+                        let [re, ga, gb, be] = [r, g1, g2, b].map(|v| raw2ev_safe(raw2ev, v));
+                        if re.min(ga).min(gb).min(be) < 2 * EV_RES {
+                            j += 2;
+                            continue;
+                        }
+                        let ge_local = (ga + gb) / 2;
+                        med_r[count] = re - ge_local;
+                        med_b[count] = be - ge_local;
+                        count += 1;
+                        j += 2;
+                    }
+                    i += 2;
+                }
+
+                let quorum = match radius {
+                    2 => 3,
+                    3 => 5,
+                    _ => 13,
+                };
+                if count < quorum {
+                    continue;
+                }
+                let dr = median_i32(&mut med_r[..count]);
+                let db = median_i32(&mut med_b[..count]);
+
+                if ge + dr <= EV_RES {
+                    continue;
+                }
+                if ge + db <= EV_RES {
+                    continue;
+                }
+
+                let r_out = ev2raw_safe(ev2raw, ge + dr);
+                let b_out = ev2raw_safe(ev2raw, ge + db);
+                rows[x as usize] = r_out;
+                rows[w + x as usize + 1] = b_out;
+            }
+        });
 }
 
 #[inline]
@@ -98,4 +124,42 @@ fn median_i32(v: &mut [i32]) -> i32 {
     }
     v.sort_unstable();
     v[v.len() / 2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn black_green_neighbours_cannot_create_colour_sparks() {
+        let (rev, fwd) = crate::build_ev_tables(2048, 15000);
+        for size in [
+            ChromaSmoothSize::TwoByTwo,
+            ChromaSmoothSize::ThreeByThree,
+            ChromaSmoothSize::FiveByFive,
+        ] {
+            let mut buf = RawBuffer::new(32, 32);
+            buf.data.fill(2080);
+            for y in (8..=16).step_by(2) {
+                for x in (8..=16).step_by(2) {
+                    if (x, y) != (12, 12) {
+                        buf.set_pixel(x + 1, y, 2048);
+                    }
+                }
+            }
+            let before = buf.data.clone();
+            chroma_smooth(&mut buf, size, &fwd, &rev);
+            assert_eq!(buf.data, before);
+        }
+    }
+
+    #[test]
+    fn still_smooths_well_exposed_colour_outliers() {
+        let (rev, fwd) = crate::build_ev_tables(2048, 15000);
+        let mut buf = RawBuffer::new(32, 32);
+        buf.data.fill(3048);
+        buf.set_pixel(12, 12, 5048);
+        chroma_smooth(&mut buf, ChromaSmoothSize::TwoByTwo, &fwd, &rev);
+        assert!(buf.pixel(12, 12).abs_diff(3048) <= 1);
+    }
 }

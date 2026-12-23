@@ -59,6 +59,7 @@ pub fn read_raw(path: &Path) -> Result<RawImage, DualIsoError> {
         rgb_cam: Default::default(),
         camera_make: raw.make.clone(),
         camera_model: raw.model.clone(),
+        left_margin: raw.active_area.map_or(0, |area| area.p.x),
         bits_per_pixel: raw.bps as u8,
         exif_blob: Vec::new(),
         exif,
