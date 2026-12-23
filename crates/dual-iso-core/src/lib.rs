@@ -88,9 +88,19 @@ pub fn quick_analyze(raw: &RawImage) -> DualIsoAnalysis {
 
 /// Run the full dual-ISO processing pipeline on a RawImage.
 /// Returns the processed 16-bit output image ready for DNG writing.
-pub fn process(mut raw: RawImage, config: &ProcessConfig) -> Result<RawImage, DualIsoError> {
+pub fn process(raw: RawImage, config: &ProcessConfig) -> Result<RawImage, DualIsoError> {
+    process_with_pixel_map(raw, config, None)
+}
+
+/// Optionally learn recurrent isolated sensor samples in a camera-specific directory.
+pub fn process_with_pixel_map(
+    mut raw: RawImage,
+    config: &ProcessConfig,
+    directory: Option<&std::path::Path>,
+) -> Result<RawImage, DualIsoError> {
     use pipeline::*;
     let c = detect::calibrate(&raw)?;
+    hot_pixels::repair(&mut raw, &c, config, directory);
     let mut blended = fusion::fuse(&raw, &c, config);
     let scale = (65535 / raw.meta.white_level.max(1)).clamp(1, 4);
     raw.meta.black_level *= scale;

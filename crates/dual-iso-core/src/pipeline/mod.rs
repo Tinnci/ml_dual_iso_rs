@@ -5,6 +5,7 @@ pub mod deinterlace;
 pub mod detect;
 pub mod dither;
 pub(crate) mod fusion;
+pub(crate) mod hot_pixels;
 pub mod interpolate;
 pub mod stripe_fix;
 pub mod white_balance;

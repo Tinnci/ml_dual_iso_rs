@@ -48,6 +48,10 @@ struct Cli {
     #[arg(long)]
     black_bad_pix: bool,
 
+    /// Learn recurring hot pixels here. Use a separate directory for each camera body.
+    #[arg(long, value_name = "DIR")]
+    pixel_map: Option<PathBuf>,
+
     // ── White balance ──────────────────────────────────────────────────────
     /// White balance mode.
     #[arg(long = "wb", value_enum, default_value = "graymax")]
@@ -197,7 +201,7 @@ fn main() -> Result<()> {
     // Parallelise rows rather than allocating a complete RAW pipeline per argument.
     let mut had_error = false;
     for path in &cli.files {
-        match process_file(path, &config) {
+        match process_file(path, &config, cli.pixel_map.as_deref()) {
             Ok(out) => println!("  -> {}", out.display()),
             Err(e)
                 if matches!(
@@ -222,7 +226,7 @@ fn main() -> Result<()> {
 
 // ─── Per-file processing ─────────────────────────────────────────────────────
 
-fn process_file(input: &Path, config: &ProcessConfig) -> Result<PathBuf> {
+fn process_file(input: &Path, config: &ProcessConfig, pixel_map: Option<&Path>) -> Result<PathBuf> {
     let out_path = derive_output_path(input)?;
 
     if config.skip_existing && out_path.exists() {
@@ -234,7 +238,7 @@ fn process_file(input: &Path, config: &ProcessConfig) -> Result<PathBuf> {
     let raw = read_raw(input).with_context(|| format!("reading {}", input.display()))?;
 
     tracing::info!("processing");
-    let processed = dual_iso_core::process(raw, config)
+    let processed = dual_iso_core::process_with_pixel_map(raw, config, pixel_map)
         .with_context(|| format!("processing {}", input.display()))?;
 
     tracing::info!("writing {}", out_path.display());

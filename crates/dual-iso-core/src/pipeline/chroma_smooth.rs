@@ -36,12 +36,14 @@ pub fn chroma_smooth(buf: &mut RawBuffer, size: ChromaSmoothSize, raw2ev: &[i32]
                 // Green average for the 2×2 block at (x,y).
                 let g1 = src.pixel_clamped(x + 1, y) as usize;
                 let g2 = src.pixel_clamped(x, y + 1) as usize;
-                let ge = (raw2ev_safe(raw2ev, g1) + raw2ev_safe(raw2ev, g2)) / 2;
-
-                // Skip very dark areas — noise there looks bad anyway.
-                if ge < 2 * EV_RES {
+                let ga = raw2ev_safe(raw2ev, g1);
+                let gb = raw2ev_safe(raw2ev, g2);
+                // Below black the log table returns a sentinel, not a measured
+                // colour ratio. Keep very faint blocks in linear sensor space.
+                if ga.min(gb) < 4 * EV_RES {
                     continue;
                 }
+                let ge = (ga + gb) / 2;
 
                 // Collect neighbourhood samples.
                 let half = radius / 2;
@@ -61,15 +63,28 @@ pub fn chroma_smooth(buf: &mut RawBuffer, size: ChromaSmoothSize, raw2ev: &[i32]
                         let g1 = src.pixel_clamped(x + i + 1, y + j) as usize;
                         let g2 = src.pixel_clamped(x + i, y + j + 1) as usize;
                         let b = src.pixel_clamped(x + i + 1, y + j + 1) as usize;
-                        let ge_local = (raw2ev_safe(raw2ev, g1) + raw2ev_safe(raw2ev, g2)) / 2;
-                        med_r[count] = raw2ev_safe(raw2ev, r) - ge_local;
-                        med_b[count] = raw2ev_safe(raw2ev, b) - ge_local;
+                        let [re, ga, gb, be] = [r, g1, g2, b].map(|v| raw2ev_safe(raw2ev, v));
+                        if re.min(ga).min(gb).min(be) < 2 * EV_RES {
+                            j += 2;
+                            continue;
+                        }
+                        let ge_local = (ga + gb) / 2;
+                        med_r[count] = re - ge_local;
+                        med_b[count] = be - ge_local;
                         count += 1;
                         j += 2;
                     }
                     i += 2;
                 }
 
+                let quorum = match radius {
+                    2 => 3,
+                    3 => 5,
+                    _ => 13,
+                };
+                if count < quorum {
+                    continue;
+                }
                 let dr = median_i32(&mut med_r[..count]);
                 let db = median_i32(&mut med_b[..count]);
 
@@ -109,4 +124,42 @@ fn median_i32(v: &mut [i32]) -> i32 {
     }
     v.sort_unstable();
     v[v.len() / 2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn black_green_neighbours_cannot_create_colour_sparks() {
+        let (rev, fwd) = crate::build_ev_tables(2048, 15000);
+        for size in [
+            ChromaSmoothSize::TwoByTwo,
+            ChromaSmoothSize::ThreeByThree,
+            ChromaSmoothSize::FiveByFive,
+        ] {
+            let mut buf = RawBuffer::new(32, 32);
+            buf.data.fill(2080);
+            for y in (8..=16).step_by(2) {
+                for x in (8..=16).step_by(2) {
+                    if (x, y) != (12, 12) {
+                        buf.set_pixel(x + 1, y, 2048);
+                    }
+                }
+            }
+            let before = buf.data.clone();
+            chroma_smooth(&mut buf, size, &fwd, &rev);
+            assert_eq!(buf.data, before);
+        }
+    }
+
+    #[test]
+    fn still_smooths_well_exposed_colour_outliers() {
+        let (rev, fwd) = crate::build_ev_tables(2048, 15000);
+        let mut buf = RawBuffer::new(32, 32);
+        buf.data.fill(3048);
+        buf.set_pixel(12, 12, 5048);
+        chroma_smooth(&mut buf, ChromaSmoothSize::TwoByTwo, &fwd, &rev);
+        assert!(buf.pixel(12, 12).abs_diff(3048) <= 1);
+    }
 }
